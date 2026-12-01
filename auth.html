@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ "Create account" if mode == "register" else "Sign in" }} · Parkwise</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body class="auth-page">
+  <main class="auth-card">
+    <a class="brand" href="{{ url_for('login') }}"><span class="brand-mark">P</span> Parkwise</a>
+    <p class="eyebrow">SMART PARKING</p>
+    <h1>{{ "Create your account" if mode == "register" else "Welcome back" }}</h1>
+    <p class="muted">{{ "Sign up to find and reserve a parking spot." if mode == "register" else "Sign in to see parking availability near you." }}</p>
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="notice {{ category }}">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+    <form method="post" class="auth-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label>Email address<input name="email" type="email" autocomplete="email" required maxlength="254"></label>
+      <label>Password<input name="password" type="password" autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}" required minlength="{{ 8 if mode == 'register' else 1 }}"></label>
+      <button class="button primary wide" type="submit">{{ "Create account" if mode == "register" else "Sign in" }}</button>
+    </form>
+    <p class="auth-switch">
+      {% if mode == "register" %}Already have an account? <a href="{{ url_for('login') }}">Sign in</a>
+      {% else %}New to Parkwise? <a href="{{ url_for('register') }}">Create an account</a>{% endif %}
+    </p>
+    <p class="fine-print">MVP demo · Parking availability is estimated from camera footage.</p>
+  </main>
+</body>
+</html>

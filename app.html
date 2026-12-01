@@ -1,0 +1,302 @@
+const appRoot = document.querySelector("#app");
+const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
+const searchInput = document.querySelector("#place-search");
+const lotList = document.querySelector("#lot-list");
+const emptySearch = document.querySelector("#empty-search");
+const lotCount = document.querySelector("#lot-count");
+const noSelection = document.querySelector("#no-selection");
+const lotContent = document.querySelector("#lot-content");
+const slotGrid = document.querySelector("#slot-grid");
+const uploadForm = document.querySelector("#upload-form");
+const addLotForm = document.querySelector("#add-lot-form");
+const toast = document.querySelector("#toast");
+let selectedLotId = null;
+let refreshTimer = null;
+let cameraStream = null;
+let cameraTimer = null;
+let jobTimer = null;
+let toastTimer = null;
+
+function showToast(message, isError = false) {
+  toast.textContent = message;
+  toast.classList.toggle("error", isError);
+  toast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.add("hidden"), 3600);
+}
+
+async function api(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set("X-CSRF-Token", csrfToken);
+  const response = await fetch(url, { ...options, headers });
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error("The server returned an unexpected response.");
+  }
+  if (!response.ok) throw new Error(data.error || "The request could not be completed.");
+  return data;
+}
+
+function escapeHtml(text) {
+  const element = document.createElement("span");
+  element.textContent = text ?? "";
+  return element.innerHTML;
+}
+
+async function loadLots(query = "") {
+  try {
+    const lots = await api(`/api/lots?q=${encodeURIComponent(query)}`);
+    lotCount.textContent = `${lots.length} ${lots.length === 1 ? "lot" : "lots"}`;
+    emptySearch.classList.toggle("hidden", lots.length !== 0);
+    lotList.innerHTML = lots.map(lot => `
+      <button class="lot-option ${lot.id === selectedLotId ? "selected" : ""}" data-lot-id="${lot.id}" type="button">
+        <strong>${escapeHtml(lot.name)}</strong>
+        <span>${escapeHtml(lot.place)}${lot.address ? ` · ${escapeHtml(lot.address)}` : ""}</span>
+        <span class="lot-availability"><span>${lot.free} available</span><span>${lot.occupancy_percent}% full</span></span>
+      </button>`).join("");
+    if (selectedLotId && lots.some(lot => lot.id === selectedLotId)) {
+      await loadLot(selectedLotId);
+    } else if (lots.length) {
+      await selectLot(lots[0].id);
+    } else {
+      stopCamera();
+      selectedLotId = null;
+      noSelection.classList.remove("hidden");
+      lotContent.classList.add("hidden");
+    }
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+async function selectLot(id) {
+  if (selectedLotId !== id) stopCamera();
+  selectedLotId = id;
+  document.querySelectorAll(".lot-option").forEach(button => {
+    button.classList.toggle("selected", Number(button.dataset.lotId) === id);
+  });
+  noSelection.classList.add("hidden");
+  lotContent.classList.remove("hidden");
+  await loadLot(id);
+}
+
+async function loadLot(id) {
+  try {
+    const lot = await api(`/api/lots/${id}`);
+    renderLot(lot);
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+function renderLot(lot) {
+  document.querySelector("#lot-name").textContent = lot.name;
+  document.querySelector("#lot-place").textContent = lot.place;
+  document.querySelector("#lot-address").textContent = lot.address;
+  document.querySelector("#free-count").textContent = lot.free;
+  document.querySelector("#occupied-count").textContent = lot.occupied;
+  document.querySelector("#reserved-count").textContent = lot.reserved;
+  document.querySelector("#occupancy-percent").textContent = `${lot.occupancy_percent}%`;
+  document.querySelector("#total-slots").textContent = `${lot.total} total slots`;
+  const rows = new Map();
+  for (const slot of lot.slots) {
+    const row = slot.name.match(/^[A-Za-z]+/)?.[0] || "Slots";
+    if (!rows.has(row)) rows.set(row, []);
+    rows.get(row).push(slot);
+  }
+  slotGrid.innerHTML = [...rows.entries()].map(([row, slots]) => `
+    <div class="slot-row">
+      <span class="row-label">${escapeHtml(row)}</span>
+      ${slots.map(slot => {
+    const owned = slot.status === "reserved" && slot.reserved_by_me;
+    const description = slot.status === "free" ? "Reserve this slot" : owned ? "Cancel your reservation" : slot.status;
+    const disabled = ["occupied", "violation"].includes(slot.status)
+      || (slot.status === "reserved" && !owned);
+    return `<button type="button" class="slot ${slot.status}" data-slot="${escapeHtml(slot.name)}" aria-label="${escapeHtml(slot.name)}: ${description}" ${disabled ? "disabled" : ""}>
+      <span>${escapeHtml(slot.name)}</span><small>${owned ? "Cancel" : slot.status === "free" ? "Available" : slot.status === "reserved" ? "Reserved" : slot.status === "violation" ? "Alert" : "Occupied"}</small>
+    </button>`;
+      }).join("")}
+    </div>`).join("");
+  const alerts = document.querySelector("#alert-list");
+  alerts.innerHTML = (lot.alerts || []).map(alert =>
+    `<div class="alert" role="alert"><strong>Parking alert</strong><span>${escapeHtml(alert.message)}</span></div>`
+  ).join("");
+  if (lot.job) {
+    const status = document.querySelector("#upload-status");
+    status.textContent = lot.job.status === "failed"
+      ? `Analysis failed: ${lot.job.error}`
+      : lot.job.status === "done" ? "Analysis complete." : `Analyzing video… ${Math.round(lot.job.progress * 100)}%`;
+  }
+}
+
+let searchDebounce;
+searchInput.addEventListener("input", () => {
+  clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(() => loadLots(searchInput.value.trim()), 180);
+});
+
+lotList.addEventListener("click", event => {
+  const button = event.target.closest("[data-lot-id]");
+  if (button) selectLot(Number(button.dataset.lotId));
+});
+
+slotGrid.addEventListener("click", async event => {
+  const button = event.target.closest("[data-slot]");
+  if (!button || !selectedLotId) return;
+  const slot = button.dataset.slot;
+  try {
+    const owned = button.classList.contains("reserved");
+    const result = owned
+      ? await api(`/api/lots/${selectedLotId}/reservations/${encodeURIComponent(slot)}/cancel`, { method: "POST" })
+      : await api(`/api/lots/${selectedLotId}/reserve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ slot }),
+        });
+    showToast(result.message);
+    await loadLot(selectedLotId);
+    await loadLots(searchInput.value.trim());
+  } catch (error) {
+    showToast(error.message, true);
+    await loadLot(selectedLotId);
+  }
+});
+
+uploadForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!selectedLotId) return;
+  const button = uploadForm.querySelector("button[type=submit]");
+  const status = document.querySelector("#upload-status");
+  button.disabled = true;
+  status.textContent = "Uploading video…";
+  try {
+    const formData = new FormData(uploadForm);
+    const result = await api(`/api/lots/${selectedLotId}/videos`, { method: "POST", body: formData });
+    status.textContent = result.message;
+    clearInterval(jobTimer);
+    jobTimer = setInterval(async () => {
+      try {
+        const job = await api(`/api/jobs/${result.job_id}`);
+        status.textContent = job.status === "failed"
+          ? `Analysis failed: ${job.error}`
+          : job.status === "done" ? "Analysis complete." : `Analyzing video… ${Math.round(job.progress * 100)}%`;
+        if (job.status === "done" || job.status === "failed") {
+          clearInterval(jobTimer);
+          button.disabled = false;
+          if (job.status === "done") {
+            showToast("Video analysis complete.");
+            await loadLot(selectedLotId);
+          }
+        }
+      } catch (error) {
+        clearInterval(jobTimer);
+        status.textContent = error.message;
+        button.disabled = false;
+      }
+    }, 1400);
+  } catch (error) {
+    status.textContent = error.message;
+    showToast(error.message, true);
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#add-lot-toggle").addEventListener("click", () => {
+  addLotForm.classList.toggle("hidden");
+});
+
+addLotForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = addLotForm.querySelector("button[type=submit]");
+  button.disabled = true;
+  try {
+    const result = await api("/api/lots", {
+      method: "POST",
+      body: new FormData(addLotForm),
+    });
+    addLotForm.reset();
+    addLotForm.classList.add("hidden");
+    searchInput.value = "";
+    await loadLots();
+    await selectLot(result.id);
+    showToast(`${result.name} added.`);
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+async function sendCameraFrame() {
+  if (!cameraStream || !selectedLotId) return;
+  const video = document.querySelector("#camera-preview");
+  if (!video.videoWidth) return;
+  const canvas = document.createElement("canvas");
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext("2d").drawImage(video, 0, 0);
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.76));
+  if (!blob) return;
+  const body = new FormData();
+  body.append("frame", blob, "camera.jpg");
+  try {
+    const lot = await api(`/api/lots/${selectedLotId}/live-frame`, { method: "POST", body });
+    renderLot(lot);
+    document.querySelector("#camera-status").textContent = "Camera connected · availability updating";
+  } catch (error) {
+    stopCamera();
+    document.querySelector("#camera-status").textContent = error.message;
+  }
+}
+
+async function cameraLoop() {
+  if (!cameraStream) return;
+  await sendCameraFrame();
+  if (cameraStream) cameraTimer = setTimeout(cameraLoop, 1400);
+}
+
+async function startCamera() {
+  const status = document.querySelector("#camera-status");
+  if (!navigator.mediaDevices?.getUserMedia) {
+    status.textContent = "Camera access requires HTTPS or localhost in a supported browser.";
+    return;
+  }
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    document.querySelector("#camera-preview").srcObject = cameraStream;
+    document.querySelector("#camera-start").classList.add("hidden");
+    document.querySelector("#camera-stop").classList.remove("hidden");
+    status.textContent = "Camera connected · starting analysis…";
+    await cameraLoop();
+  } catch (error) {
+    status.textContent = error.name === "NotAllowedError"
+      ? "Camera permission was denied. Allow access in your browser and retry."
+      : `Could not start camera: ${error.message}`;
+  }
+}
+
+function stopCamera() {
+  clearInterval(cameraTimer);
+  cameraTimer = null;
+  if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
+  cameraStream = null;
+  const preview = document.querySelector("#camera-preview");
+  if (preview) preview.srcObject = null;
+  const start = document.querySelector("#camera-start");
+  const stop = document.querySelector("#camera-stop");
+  if (start) start.classList.remove("hidden");
+  if (stop) stop.classList.add("hidden");
+  const status = document.querySelector("#camera-status");
+  if (status) status.textContent = "Camera stopped.";
+}
+
+document.querySelector("#camera-start").addEventListener("click", startCamera);
+document.querySelector("#camera-stop").addEventListener("click", stopCamera);
+window.addEventListener("beforeunload", stopCamera);
+
+loadLots();
+refreshTimer = setInterval(() => {
+  if (selectedLotId && !cameraStream) loadLot(selectedLotId);
+}, 6000);

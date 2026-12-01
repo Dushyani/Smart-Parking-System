@@ -1,0 +1,5 @@
+Open PowerShell.
+Run:
+cd C:\Users\Dell\parking_lot_project
+& "C:\Users\Dell\AppData\Local\Programs\Python\Python312\python.exe" main.py 
+Leave that PowerShell window open. When you see Running on http://127.0.0.1:5000, open http://127.0.0.1:5000 in Chrome.
